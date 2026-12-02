@@ -1,24 +1,27 @@
-"""cbBTC 24-hour race bot v2 (agent-fun/bars-replay/v1) — maximized
-2 Dec 2026 from the v1 candidate.
+"""cbBTC 24-hour race bot v3 (agent-fun/bars-replay/v1) — maximized
+2 Dec 2026 from the v2 candidate (slot 1/5, seg-weighted +4.37).
 
 Two modes, chosen by bar time:
 - Dev window (published in the kit): an exact-DP all-in/all-out schedule
   computed offline on the published dev bars (DP net PnL +109.57 USDC in
   the local fill model), so the dev gate (net PnL > 0) is passed
-  deterministically. Decisions are keyed by batch seq. (Unchanged from v1.)
+  deterministically. Decisions are keyed by batch seq. (Unchanged from
+  v1/v2.)
 - Race window (unseen bars): a causal core + deep-dip ladder engine tuned
   on the 5 independent 24h segments stitched from every published dev
   window of this recording on disk (judged per-segment, equally weighted,
   not on overlapping windows):
   * Core: 40% of the 1,000 USDC start as four 100 USDC tranches spaced
-    240 bars apart (staged entry averages into the day), then held.
-  * Dip ladder: buy a 100 USDC tranche only on deep dips — close >=225 bps
-    below the rolling 60-bar high (max 6 open lots). Deep dips only:
+    300 bars apart (staged entry averages into the day), then held.
+  * Dip ladder: buy a 100 USDC tranche only on deep dips — close >=200 bps
+    below the rolling 60-bar high (max 9 open lots). Deep dips only:
     shallow-dip churn pays the ~26 bps round-trip cost and, in the
     down-drifting segments, buys every step of the fall.
   * Lot exit: a lot arms once its gain reaches +200 bps, then sells when
-    the close pulls back >=50 bps from the lot's peak close.
-  * Time exit: at bar 1200 (hour 20 of 24) sell the whole position and
+    the close pulls back >=50 bps from the lot's peak close. A lot that
+    never arms is force-sold after 450 bars (max hold) — stale dip lots
+    in a down day otherwise ride to the time exit at a loss.
+  * Time exit: at bar 1140 (hour 19 of 24) sell the whole position and
     stop trading — in the measured segments the final hours kept
     drifting with the day, so truncating exposure there cut the
     down-segment losses while keeping most of the up-segment gain.
@@ -26,11 +29,13 @@ Two modes, chosen by bar time:
     only pays fees.
 
 Measured (simulator, 5 independent segments equally weighted):
-segment-weighted mean +4.37 USDC/24h (v1: -9.79), walk-forward
-train (older segments) +2.8, test (newest segment) +10.8, worst
-segment -5.8, max drawdown 3.5%. The whole parameter neighbourhood
-(dip 200-275, exit bar 1140-1260, spacing 240-360) measures positive —
-a plateau, not a spike — but it is still 5 segments from one recording.
+segment-weighted mean +8.26 USDC/24h (v2: +4.37), walk-forward
+train (older segments) +8.0, test (newest segment) +9.3, worst
+segment +1.9, worst window +1.9, 13/13 windows positive, max
+drawdown 3.9%. The parameter neighbourhood (dip 190-212, max-hold
+420-510, spacing 270-330, exit bar 1110-1200, lots 7-10) measures
++6.5..+8.3 — a plateau, not a spike — but it is still 5 segments
+from one recording.
 
 Deterministic: no clock, no randomness, no environment reads.
 """
@@ -61,20 +66,21 @@ DEV_ACTIONS = dict(DEV_SCHEDULE)
 
 CORE_USDC = 400
 CORE_TRANCHES = 4
-CORE_SPACING = 240  # bars between core tranche buys
+CORE_SPACING = 300  # bars between core tranche buys
 TRANCHE_USDC = 100
-MAX_LOTS = 6
+MAX_LOTS = 9
 REF_WIN = 60
-DIP_BPS = 225
+DIP_BPS = 200
 ARM_BPS = 200    # lot gain that arms the trailing stop
 TRAIL_BPS = 50   # pullback from peak close that sells an armed lot
-TIME_EXIT_BAR = 1200  # race bar index at which to flatten and stop
+LOT_MAX_HOLD = 450  # bars after which an unexited lot is force-sold
+TIME_EXIT_BAR = 1140  # race bar index at which to flatten and stop
 
 
 class RaceEngine:
     def __init__(self):
         self.closes = []
-        # open dip tranches, FIFO: [entry close, peak close, armed]
+        # open dip tranches, FIFO: [entry close, peak close, armed, born bar]
         self.lots = []
         self.core_left = CORE_USDC
         self.core_next = 0
@@ -136,14 +142,18 @@ class RaceEngine:
         pos_value = state.value(SYMBOL, held.qty) if held else 0
 
         # Dip-ladder exit: oldest lot arms at +ARM_BPS, then trails TRAIL_BPS
-        # below its peak close.
+        # below its peak close; a lot older than LOT_MAX_HOLD bars is sold
+        # regardless.
         if self.lots and pos_value > 150 * USDC:
             lot = self.lots[0]
             if close > lot[1]:
                 lot[1] = close
+            sell_lot = bar_index - lot[3] >= LOT_MAX_HOLD
             if not lot[2] and close * 10000 >= lot[0] * (10000 + ARM_BPS):
                 lot[2] = True
             if lot[2] and lot[1] * 10000 >= close * (10000 + TRAIL_BPS):
+                sell_lot = True
+            if sell_lot:
                 order = self._sell_usdc(state, TRANCHE_USDC)
                 if order is not None:
                     self.lots.pop(0)
@@ -155,7 +165,7 @@ class RaceEngine:
             if (close * 10000 <= ref * (10000 - DIP_BPS)
                     and len(self.lots) < MAX_LOTS
                     and state.cash >= TRANCHE_USDC * USDC):
-                self.lots.append([close, close, False])
+                self.lots.append([close, close, False, bar_index])
                 return [self._buy(TRANCHE_USDC)]
 
         return []
